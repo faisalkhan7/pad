@@ -77,25 +77,25 @@ class MainActivity : Activity() {
             else Toast.makeText(this, "TradingView n'est pas installé", Toast.LENGTH_SHORT).show()
         }
 
-        header("2. Commandes (DualSense)")
+        header("2. Commandes")
         text(
             """
-            Joystick gauche : déplacer le graphique
-            Joystick droit : déplacer le curseur
+            Joystick gauche : déplacer le curseur
+            Joystick droit : déplacer le graphique
+            A : clic (maintenu = glisser / dessiner)
+            B : retour
+            Y : double-clic
+            X, croix directionnelle : raccourcis
+            R1 / L1 : avancer / reculer dans le temps
             R2 / L2 : zoom avant / arrière
-            Croix ✕ : toucher sous le curseur
-            Carré ▢ (maintenu) : doigt posé — réticule, dessin, glisser
-            Triangle △ : double-toucher
-            Rond ○ : retour
             L3 : curseur précis / rapide
             R3 : recentrer le curseur
-            Options : pause (pour taper au clavier)
-            L1, R1, croix directionnelle : raccourcis
+            Start : pause (pour taper au clavier)
             """.trimIndent()
         )
 
         header("3. Raccourcis")
-        text("Place le curseur sur un bouton de TradingView (unité de temps, liste d'actifs, indicateurs…), maintiens Create et appuie sur L1, R1 ou une direction de la croix. Ensuite, ce bouton touche directement cet endroit.")
+        text("Place le curseur sur un bouton de TradingView (unité de temps, liste d'actifs, indicateurs…), maintiens Back/Select et appuie sur X ou une direction de la croix. Ensuite, ce bouton touche directement cet endroit.")
         slots = text("")
         button("Effacer tous les raccourcis") {
             prefs.clearSlots(); refresh()
