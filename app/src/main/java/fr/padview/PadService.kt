@@ -67,6 +67,7 @@ class PadService : AccessibilityService() {
     private var lt = 0f; private var rt = 0f
     private var hatX = 0; private var hatY = 0
     private var l2Key = false; private var r2Key = false
+    private var l1Held = false; private var r1Held = false
     private var holdKey = false
     private var createHeld = false
 
@@ -199,7 +200,10 @@ class PadService : AccessibilityService() {
     private fun resetPad() {
         lx = 0f; ly = 0f; rx = 0f; ry = 0f; lt = 0f; rt = 0f
         hatX = 0; hatY = 0
-        l2Key = false; r2Key = false; holdKey = false; createHeld = false
+        l2Key = false; r2Key = false
+        l1Held = false; r1Held = false
+        holdKey = false; createHeld = false
+        cursorView?.setPressedState(false)
         queue.clear()
     }
 
@@ -212,24 +216,31 @@ class PadService : AccessibilityService() {
         val down = event.action == KeyEvent.ACTION_DOWN
         val first = down && event.repeatCount == 0
 
-        if (code == KeyEvent.KEYCODE_BUTTON_START) { // Options
+        if (code == KeyEvent.KEYCODE_BUTTON_START) { // Start
             if (first) togglePause()
             return true
         }
         if (paused) return false
 
         when (code) {
-            KeyEvent.KEYCODE_BUTTON_A -> if (first) queue.add { tap(cx, cy) }          // Croix
-            KeyEvent.KEYCODE_BUTTON_B -> if (first) performGlobalAction(GLOBAL_ACTION_BACK) // Rond
-            KeyEvent.KEYCODE_BUTTON_X -> { holdKey = down; cursorView?.setPressedState(down) } // Carré
-            KeyEvent.KEYCODE_BUTTON_Y -> if (first) queue.add { doubleTap(cx, cy) }    // Triangle
+            // A : clic. Maintenu + curseur = glisser / dessiner.
+            KeyEvent.KEYCODE_BUTTON_A -> {
+                if (down != holdKey) {
+                    holdKey = down
+                    cursorView?.setPressedState(down)
+                    if (!down && !fingerDown) queue.add { tap(cx, cy) }
+                }
+            }
+            KeyEvent.KEYCODE_BUTTON_B -> if (first) performGlobalAction(GLOBAL_ACTION_BACK)
+            KeyEvent.KEYCODE_BUTTON_X -> if (first) slotPress("X")
+            KeyEvent.KEYCODE_BUTTON_Y -> if (first) queue.add { doubleTap(cx, cy) }
             KeyEvent.KEYCODE_BUTTON_L2 -> l2Key = down
             KeyEvent.KEYCODE_BUTTON_R2 -> r2Key = down
-            KeyEvent.KEYCODE_BUTTON_SELECT -> createHeld = down                        // Create
+            KeyEvent.KEYCODE_BUTTON_L1 -> l1Held = down
+            KeyEvent.KEYCODE_BUTTON_R1 -> r1Held = down
+            KeyEvent.KEYCODE_BUTTON_SELECT -> createHeld = down                        // Back / Select
             KeyEvent.KEYCODE_BUTTON_THUMBR -> if (first) centerCursor()                // R3
             KeyEvent.KEYCODE_BUTTON_THUMBL -> if (first) toggleFine()                  // L3
-            KeyEvent.KEYCODE_BUTTON_L1 -> if (first) slotPress("L1")
-            KeyEvent.KEYCODE_BUTTON_R1 -> if (first) slotPress("R1")
             KeyEvent.KEYCODE_DPAD_UP -> if (first) slotPress("HAUT")
             KeyEvent.KEYCODE_DPAD_DOWN -> if (first) slotPress("BAS")
             KeyEvent.KEYCODE_DPAD_LEFT -> if (first) slotPress("GAUCHE")
@@ -257,7 +268,7 @@ class PadService : AccessibilityService() {
         }
         val s = prefs.slot(name)
         if (s == null) {
-            toast("Raccourci $name vide : place le curseur, maintiens Create et appuie sur $name")
+            toast("Raccourci $name vide : place le curseur, maintiens Back/Select et appuie sur $name")
             return
         }
         val x = s.first * w; val y = s.second * h
@@ -266,7 +277,7 @@ class PadService : AccessibilityService() {
 
     private fun togglePause() {
         paused = !paused
-        toast(if (paused) "PadView en pause (Options pour reprendre)" else "PadView actif")
+        toast(if (paused) "PadView en pause (Start pour reprendre)" else "PadView actif")
         updateState()
     }
 
@@ -295,7 +306,7 @@ class PadService : AccessibilityService() {
         lt = max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE))
         rt = max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS))
 
-        // Croix directionnelle de la DualSense = axes "hat" : on détecte les appuis.
+        // Croix directionnelle = axes "hat" : on détecte les appuis.
         val hx = e.getAxisValue(MotionEvent.AXIS_HAT_X).roundToInt()
         val hy = e.getAxisValue(MotionEvent.AXIS_HAT_Y).roundToInt()
         if (hx != hatX) {
@@ -334,8 +345,8 @@ class PadService : AccessibilityService() {
         }
         val (w, h) = screen()
 
-        // 1. Curseur (joystick droit) — courbe quadratique pour la précision
-        val ax = dz(rx); val ay = dz(ry)
+        // 1. Curseur (joystick GAUCHE) — courbe quadratique pour la précision
+        val ax = dz(lx); val ay = dz(ly)
         if (ax != 0f || ay != 0f) {
             val speed = (300f + prefs.cursorSpeed * 180f) * (if (fine) 0.35f else 1f)
             cx = (cx + ax * abs(ax) * speed * dt).coerceIn(0f, w - 1f)
@@ -343,8 +354,8 @@ class PadService : AccessibilityService() {
             moveCursorView()
         }
 
-        // 2. Défilement (joystick gauche)
-        val px = dz(lx); val py = dz(ly)
+        // 2. Défilement du graphique (joystick DROIT)
+        val px = dz(rx); val py = dz(ry)
         val panning = px != 0f || py != 0f
         if (panning && fingerDown && fingerMode == Mode.PAN) {
             val s = (if (prefs.invertPan) 1f else -1f) * (200f + prefs.panSpeed * 160f) * dt
@@ -387,7 +398,12 @@ class PadService : AccessibilityService() {
             }
             Mode.NONE -> {
                 if (fingerDown) { endFinger(); return }
-                // 4. Zoom (gâchettes)
+                // 4. Avancer / reculer dans le temps (R1 / L1)
+                if (r1Held != l1Held) {
+                    dispatch(swipeTime(w, h, r1Held), false)
+                    return
+                }
+                // 5. Zoom (gâchettes)
                 val zin = max(rt, if (r2Key) 1f else 0f)
                 val zout = max(lt, if (l2Key) 1f else 0f)
                 if (zin > 0.2f) dispatch(pinch(w, h, true, zin), false)
@@ -483,6 +499,17 @@ class PadService : AccessibilityService() {
         return GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(left, 0, 110))
             .addStroke(GestureDescription.StrokeDescription(right, 0, 110))
+            .build()
+    }
+
+    /** Glissement horizontal court pour avancer (forward) ou reculer dans le temps. */
+    private fun swipeTime(w: Float, h: Float, forward: Boolean): GestureDescription {
+        val y = h * 0.45f
+        val from = if (forward) w * 0.66f else w * 0.34f
+        val to = if (forward) w * 0.44f else w * 0.56f
+        val p = Path().apply { moveTo(from, y); lineTo(to, y) }
+        return GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 220))
             .build()
     }
 
