@@ -50,6 +50,6 @@ class Prefs(context: Context) {
 
     companion object {
         const val TRADINGVIEW = "com.tradingview.tradingviewapp"
-        val SLOTS = listOf("L1", "R1", "HAUT", "BAS", "GAUCHE", "DROITE")
+        val SLOTS = listOf("X", "HAUT", "BAS", "GAUCHE", "DROITE")
     }
 }
