@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PadView</string>
+    <string name="service_name">PadView – manette pour TradingView</string>
+    <string name="service_description">Transforme les boutons et joysticks de ta manette en gestes tactiles dans TradingView. Ne lit pas le contenu de l\'écran et n\'a pas accès à Internet.</string>
+</resources>
