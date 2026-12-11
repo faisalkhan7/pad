@@ -100,7 +100,7 @@ class MainActivity : Activity() {
         text(
             """
             1. Appuie sur Select : le curseur devient rouge.
-            2. Fais tes clics avec A, comme d'habitude (ex. ouvrir le menu des timeframes, puis choisir « 5m »). Chaque clic est mémorisé.
+            2. Fais tes gestes comme d'habitude : clics avec A, défilement avec le joystick droit ou A maintenu (ex. ouvrir le menu des timeframes, faire défiler, choisir « 5m »). Chaque étape est mémorisée.
             3. Appuie sur le bouton à programmer : X, Y, ou L1 maintenu + A/B/X/Y pour un timeframe.
             Select annule l'enregistrement. Un raccourci enregistré remplace l'ancien.
 
