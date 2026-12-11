@@ -80,22 +80,33 @@ class MainActivity : Activity() {
         header("2. Commandes")
         text(
             """
-            Joystick gauche : déplacer le curseur
+            Joystick gauche : curseur (rapide)
+            Croix directionnelle : curseur lent (précision)
             Joystick droit : déplacer le graphique
+            R2 / L2 : zoom avant / arrière
             A : clic (maintenu = glisser / dessiner)
             B : retour
-            Y : double-clic
-            X, croix directionnelle : raccourcis
-            R1 / L1 : avancer / reculer dans le temps
-            R2 / L2 : zoom avant / arrière
-            L3 : curseur précis / rapide
-            R3 : recentrer le curseur
+            X, Y : raccourcis
+            L1 / R1 : timeframe précédent / suivant
+            L1 maintenu + A / B / X / Y : timeframes 1 à 4
+            R1 maintenu + A / B / X / Y : timeframes 5 à 8
+            Select : enregistrer un raccourci
             Start : pause (pour taper au clavier)
+            L3 : curseur précis / rapide — R3 : recentrer
             """.trimIndent()
         )
 
-        header("3. Raccourcis")
-        text("Place le curseur sur un bouton de TradingView (unité de temps, liste d'actifs, indicateurs…), maintiens Back/Select et appuie sur X ou une direction de la croix. Ensuite, ce bouton touche directement cet endroit.")
+        header("3. Raccourcis et timeframes")
+        text(
+            """
+            1. Appuie sur Select : le curseur devient rouge.
+            2. Fais tes clics avec A, comme d'habitude (ex. ouvrir le menu des timeframes, puis choisir « 5m »). Chaque clic est mémorisé.
+            3. Appuie sur le bouton à programmer : X, Y, ou L1 maintenu + A/B/X/Y pour un timeframe.
+            Select annule l'enregistrement. Un raccourci enregistré remplace l'ancien.
+
+            Astuce scalping : enregistre tes timeframes dans l'ordre (1m = L1+A, 3m = L1+B, 5m = L1+X, 15m = L1+Y…). L1 / R1 passent ensuite de l'un à l'autre en un seul appui.
+            """.trimIndent()
+        )
         slots = text("")
         button("Effacer tous les raccourcis") {
             prefs.clearSlots(); refresh()
@@ -103,9 +114,11 @@ class MainActivity : Activity() {
         }
 
         header("4. Réglages")
-        slider("Vitesse du curseur", prefs.cursorSpeed) { prefs.cursorSpeed = it }
+        slider("Vitesse du joystick (curseur)", prefs.cursorSpeed) { prefs.cursorSpeed = it }
+        slider("Vitesse de la croix (précision)", prefs.dpadSpeed) { prefs.dpadSpeed = it }
         slider("Vitesse de défilement", prefs.panSpeed) { prefs.panSpeed = it }
         slider("Force du zoom", prefs.zoomStrength) { prefs.zoomStrength = it }
+        slider("Délai entre les clics d'un raccourci", prefs.macroDelay) { prefs.macroDelay = it }
         CheckBox(this).apply {
             text = "Inverser le sens du défilement"; isChecked = prefs.invertPan
             setOnCheckedChangeListener { _, c -> prefs.invertPan = c }
