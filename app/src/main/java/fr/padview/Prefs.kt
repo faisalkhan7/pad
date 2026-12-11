@@ -38,31 +38,34 @@ class Prefs(context: Context) {
         set(v) = sp.edit().putBoolean("all_apps", v).apply()
 
     /**
-     * Un raccourci = une suite de clics (positions en fraction de l'écran, 0..1).
-     * Ex. : ouvrir le menu des timeframes puis choisir « 5m ».
+     * Un raccourci = une suite d'étapes : clics et défilements.
+     * Positions en fraction de l'écran (0..1).
+     * Ex. : ouvrir le menu des timeframes, faire défiler la liste, choisir « 5m ».
      */
-    fun macro(name: String): List<Pair<Float, Float>>? {
+    fun macro(name: String): List<Step>? {
         val s = sp.getString("macro_$name", null)
         if (s != null) {
-            val pts = s.split(';').mapNotNull { p ->
-                val xy = p.split(',')
-                if (xy.size != 2) null
-                else {
-                    val x = xy[0].toFloatOrNull(); val y = xy[1].toFloatOrNull()
-                    if (x == null || y == null) null else x to y
+            val steps = s.split(';').mapNotNull { part ->
+                val v = part.split(',').mapNotNull { it.toFloatOrNull() }
+                when (v.size) {
+                    2 -> Step(v[0], v[1])
+                    4 -> Step(v[0], v[1], v[2], v[3])
+                    else -> null
                 }
             }
-            return pts.ifEmpty { null }
+            return steps.ifEmpty { null }
         }
         // Compatibilité avec les raccourcis d'un seul clic des versions précédentes
         if (sp.contains("slot_${name}_x")) {
-            return listOf(sp.getFloat("slot_${name}_x", 0.5f) to sp.getFloat("slot_${name}_y", 0.5f))
+            return listOf(Step(sp.getFloat("slot_${name}_x", 0.5f), sp.getFloat("slot_${name}_y", 0.5f)))
         }
         return null
     }
 
-    fun saveMacro(name: String, pts: List<Pair<Float, Float>>) {
-        val s = pts.joinToString(";") { "${it.first},${it.second}" }
+    fun saveMacro(name: String, steps: List<Step>) {
+        val s = steps.joinToString(";") {
+            if (it.isSwipe) "${it.x},${it.y},${it.x2},${it.y2}" else "${it.x},${it.y}"
+        }
         sp.edit().putString("macro_$name", s)
             .remove("slot_${name}_x").remove("slot_${name}_y").apply()
     }
@@ -83,4 +86,9 @@ class Prefs(context: Context) {
         val SLOTS = listOf("X", "Y", "TF1", "TF2", "TF3", "TF4", "TF5", "TF6", "TF7", "TF8")
         val TIMEFRAMES = SLOTS.filter { it.startsWith("TF") }
     }
+}
+
+/** Une étape de raccourci : un clic (x, y) ou un défilement de (x, y) vers (x2, y2). */
+data class Step(val x: Float, val y: Float, val x2: Float = -1f, val y2: Float = -1f) {
+    val isSwipe get() = x2 >= 0f
 }
