@@ -25,20 +25,28 @@ import android.widget.Toast
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sign
 
 /**
  * Service d'accessibilité qui transforme la manette en gestes tactiles.
  *
- * - Boutons : reçus via onKeyEvent (filtre de touches d'accessibilité).
- * - Joysticks / gâchettes / croix directionnelle (axes) : reçus par une
- *   minuscule fenêtre invisible qui prend le focus clavier/manette.
- * - Gestes : injectés avec dispatchGesture (taps, glisser continu, pincer).
+ * Commandes :
+ *  - Joystick gauche : curseur (rapide) — Croix directionnelle : curseur lent (précision)
+ *  - Joystick droit : déplacer le graphique — R2 / L2 : zoom
+ *  - A : clic (maintenu = glisser / dessiner) — B : retour
+ *  - X, Y : raccourcis
+ *  - L1 / R1 (appui court) : timeframe précédent / suivant
+ *  - L1 maintenu + A/B/X/Y : timeframes 1 à 4 — R1 maintenu + A/B/X/Y : timeframes 5 à 8
+ *  - Select : enregistrer un raccourci (clics avec A, puis le bouton à programmer)
+ *  - Start : pause — R3 : recentrer — L3 : curseur précis / rapide
  */
 class PadService : AccessibilityService() {
 
     private enum class Mode { NONE, PAN, HOLD }
+
+    private class Job(val at: Long, val make: () -> GestureDescription)
 
     private lateinit var prefs: Prefs
     private lateinit var wm: WindowManager
@@ -54,6 +62,7 @@ class PadService : AccessibilityService() {
     private var paused = false
     private var inTarget = false
     private var connected = false
+    private var lastFocusCheck = 0L
 
     // Curseur virtuel (coordonnées écran)
     private var cx = 0f
@@ -66,10 +75,20 @@ class PadService : AccessibilityService() {
     private var rx = 0f; private var ry = 0f
     private var lt = 0f; private var rt = 0f
     private var hatX = 0; private var hatY = 0
+    private var keyUp = false; private var keyDown = false
+    private var keyLeft = false; private var keyRight = false
+    private var prevDx = 0; private var prevDy = 0
     private var l2Key = false; private var r2Key = false
     private var l1Held = false; private var r1Held = false
+    private var l1Combo = false; private var r1Combo = false
     private var holdKey = false
-    private var createHeld = false
+
+    // Enregistrement de raccourci
+    private var recording = false
+    private val recorded = mutableListOf<Pair<Float, Float>>()
+
+    // Timeframes
+    private var tfIndex = -1
 
     // Gestes
     private var inFlight = false
@@ -79,7 +98,7 @@ class PadService : AccessibilityService() {
     private var fx = 0f; private var fy = 0f
     private var panTx = 0f; private var panTy = 0f
     private var nudge = 1f
-    private val queue = ArrayDeque<() -> GestureDescription>()
+    private val queue = ArrayDeque<Job>()
     private var lastTick = 0L
 
     // ------------------------------------------------------------------ cycle de vie
@@ -115,7 +134,6 @@ class PadService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
-        // On ignore nos propres fenêtres, la barre système et les claviers.
         if (pkg == packageName || pkg == "com.android.systemui" || pkg in imePackages) return
         val now = pkg == Prefs.TRADINGVIEW
         if (now != inTarget) {
@@ -197,12 +215,27 @@ class PadService : AccessibilityService() {
         if (a) inputView?.requestFocus() else resetPad()
     }
 
+    /** Si une autre fenêtre a pris le focus manette, on le reprend (vérifié chaque seconde). */
+    private fun refocus() {
+        val v = inputView ?: return
+        val lp = inputLp ?: return
+        if (v.hasWindowFocus()) return
+        try {
+            lp.flags = inputFlags(focusable = false)
+            wm.updateViewLayout(v, lp)
+            lp.flags = inputFlags(focusable = true)
+            wm.updateViewLayout(v, lp)
+        } catch (_: Exception) {}
+        v.requestFocus()
+    }
+
     private fun resetPad() {
         lx = 0f; ly = 0f; rx = 0f; ry = 0f; lt = 0f; rt = 0f
         hatX = 0; hatY = 0
+        keyUp = false; keyDown = false; keyLeft = false; keyRight = false
         l2Key = false; r2Key = false
-        l1Held = false; r1Held = false
-        holdKey = false; createHeld = false
+        l1Held = false; r1Held = false; l1Combo = false; r1Combo = false
+        holdKey = false
         cursorView?.setPressedState(false)
         queue.clear()
     }
@@ -216,11 +249,28 @@ class PadService : AccessibilityService() {
         val down = event.action == KeyEvent.ACTION_DOWN
         val first = down && event.repeatCount == 0
 
-        if (code == KeyEvent.KEYCODE_BUTTON_START) { // Start
+        if (code == KeyEvent.KEYCODE_BUTTON_START) {
             if (first) togglePause()
             return true
         }
         if (paused) return false
+
+        // L1 / R1 maintenus + A/B/X/Y = timeframe direct
+        val face = code == KeyEvent.KEYCODE_BUTTON_A || code == KeyEvent.KEYCODE_BUTTON_B ||
+            code == KeyEvent.KEYCODE_BUTTON_X || code == KeyEvent.KEYCODE_BUTTON_Y
+        if (face && (l1Held || r1Held)) {
+            if (first) {
+                val n = when (code) {
+                    KeyEvent.KEYCODE_BUTTON_A -> 1
+                    KeyEvent.KEYCODE_BUTTON_B -> 2
+                    KeyEvent.KEYCODE_BUTTON_X -> 3
+                    else -> 4
+                }
+                val tf = if (l1Held) { l1Combo = true; n } else { r1Combo = true; n + 4 }
+                slotPress("TF$tf")
+            }
+            return true
+        }
 
         when (code) {
             // A : clic. Maintenu + curseur = glisser / dessiner.
@@ -228,23 +278,40 @@ class PadService : AccessibilityService() {
                 if (down != holdKey) {
                     holdKey = down
                     cursorView?.setPressedState(down)
-                    if (!down && !fingerDown) queue.add { tap(cx, cy) }
+                    if (down && recording) {
+                        val (w, h) = screen()
+                        recorded.add(cx / w to cy / h)
+                        toast("Clic ${recorded.size} enregistré — continue ou appuie sur le bouton à programmer")
+                    }
+                    if (!down && !fingerDown) enqueue(0) { tap(cx, cy) }
                 }
             }
             KeyEvent.KEYCODE_BUTTON_B -> if (first) performGlobalAction(GLOBAL_ACTION_BACK)
             KeyEvent.KEYCODE_BUTTON_X -> if (first) slotPress("X")
-            KeyEvent.KEYCODE_BUTTON_Y -> if (first) queue.add { doubleTap(cx, cy) }
+            KeyEvent.KEYCODE_BUTTON_Y -> if (first) slotPress("Y")
             KeyEvent.KEYCODE_BUTTON_L2 -> l2Key = down
             KeyEvent.KEYCODE_BUTTON_R2 -> r2Key = down
-            KeyEvent.KEYCODE_BUTTON_L1 -> l1Held = down
-            KeyEvent.KEYCODE_BUTTON_R1 -> r1Held = down
-            KeyEvent.KEYCODE_BUTTON_SELECT -> createHeld = down                        // Back / Select
-            KeyEvent.KEYCODE_BUTTON_THUMBR -> if (first) centerCursor()                // R3
-            KeyEvent.KEYCODE_BUTTON_THUMBL -> if (first) toggleFine()                  // L3
-            KeyEvent.KEYCODE_DPAD_UP -> if (first) slotPress("HAUT")
-            KeyEvent.KEYCODE_DPAD_DOWN -> if (first) slotPress("BAS")
-            KeyEvent.KEYCODE_DPAD_LEFT -> if (first) slotPress("GAUCHE")
-            KeyEvent.KEYCODE_DPAD_RIGHT -> if (first) slotPress("DROITE")
+            KeyEvent.KEYCODE_BUTTON_L1 -> {
+                if (first) { l1Held = true; l1Combo = false }
+                else if (!down) {
+                    l1Held = false
+                    if (!l1Combo) cycleTimeframe(-1)
+                }
+            }
+            KeyEvent.KEYCODE_BUTTON_R1 -> {
+                if (first) { r1Held = true; r1Combo = false }
+                else if (!down) {
+                    r1Held = false
+                    if (!r1Combo) cycleTimeframe(+1)
+                }
+            }
+            KeyEvent.KEYCODE_BUTTON_SELECT -> if (first) toggleRecording()
+            KeyEvent.KEYCODE_BUTTON_THUMBR -> if (first) centerCursor()
+            KeyEvent.KEYCODE_BUTTON_THUMBL -> if (first) toggleFine()
+            KeyEvent.KEYCODE_DPAD_UP -> keyUp = down
+            KeyEvent.KEYCODE_DPAD_DOWN -> keyDown = down
+            KeyEvent.KEYCODE_DPAD_LEFT -> keyLeft = down
+            KeyEvent.KEYCODE_DPAD_RIGHT -> keyRight = down
             else -> return false
         }
         return true
@@ -259,20 +326,72 @@ class PadService : AccessibilityService() {
             (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
     }
 
+    private fun label(name: String) = if (name.startsWith("TF")) "Timeframe ${name.drop(2)}" else "Raccourci $name"
+
+    /** Joue un raccourci, ou l'enregistre si on est en mode enregistrement. */
     private fun slotPress(name: String) {
+        if (recording) {
+            if (recorded.isEmpty()) {
+                toast("Fais d'abord au moins un clic avec A, puis appuie sur le bouton à programmer")
+                return
+            }
+            prefs.saveMacro(name, recorded.toList())
+            toast("${label(name)} enregistré (${recorded.size} clic${if (recorded.size > 1) "s" else ""})")
+            stopRecording()
+            return
+        }
+        val pts = prefs.macro(name)
+        if (pts == null) {
+            toast("${label(name)} vide : appuie sur Select pour l'enregistrer")
+            return
+        }
+        playMacro(pts)
+        if (name.startsWith("TF")) tfIndex = Prefs.TIMEFRAMES.indexOf(name)
+    }
+
+    private fun playMacro(pts: List<Pair<Float, Float>>) {
         val (w, h) = screen()
-        if (createHeld) {
-            prefs.saveSlot(name, cx / w, cy / h)
-            toast("Raccourci $name enregistré à la position du curseur")
+        val delay = 150L + prefs.macroDelay * 70L
+        pts.forEachIndexed { i, p ->
+            val x = p.first * w; val y = p.second * h
+            enqueue(i * delay) { tap(x, y) }
+        }
+    }
+
+    /** L1 / R1 : passe au timeframe enregistré précédent / suivant (en boucle). */
+    private fun cycleTimeframe(dir: Int) {
+        if (recording) { toast("Maintiens L1 ou R1 et appuie sur A/B/X/Y pour enregistrer un timeframe"); return }
+        val saved = Prefs.TIMEFRAMES.indices.filter { prefs.macro(Prefs.TIMEFRAMES[it]) != null }
+        if (saved.isEmpty()) {
+            toast("Aucun timeframe : Select, clics avec A, puis L1 + A pour le timeframe 1")
             return
         }
-        val s = prefs.slot(name)
-        if (s == null) {
-            toast("Raccourci $name vide : place le curseur, maintiens Back/Select et appuie sur $name")
-            return
+        val pos = saved.indexOf(tfIndex)
+        val next = if (pos < 0) {
+            if (dir > 0) saved.first() else saved.last()
+        } else saved[(pos + dir + saved.size) % saved.size]
+        tfIndex = next
+        val name = Prefs.TIMEFRAMES[next]
+        playMacro(prefs.macro(name)!!)
+        toast("TF ${next + 1}")
+    }
+
+    private fun toggleRecording() {
+        if (recording) {
+            stopRecording()
+            toast("Enregistrement annulé")
+        } else {
+            recording = true
+            recorded.clear()
+            cursorView?.setRecording(true)
+            toast("● Enregistrement : fais tes clics avec A (ex. menu des timeframes puis « 5m »), puis appuie sur X, Y ou L1/R1 + A/B/X/Y. Select pour annuler.")
         }
-        val x = s.first * w; val y = s.second * h
-        queue.add { tap(x, y) }
+    }
+
+    private fun stopRecording() {
+        recording = false
+        recorded.clear()
+        cursorView?.setRecording(false)
     }
 
     private fun togglePause() {
@@ -305,25 +424,19 @@ class PadService : AccessibilityService() {
         ry = if (has(MotionEvent.AXIS_RZ)) e.getAxisValue(MotionEvent.AXIS_RZ) else e.getAxisValue(MotionEvent.AXIS_RY)
         lt = max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE))
         rt = max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS))
-
-        // Croix directionnelle = axes "hat" : on détecte les appuis.
-        val hx = e.getAxisValue(MotionEvent.AXIS_HAT_X).roundToInt()
-        val hy = e.getAxisValue(MotionEvent.AXIS_HAT_Y).roundToInt()
-        if (hx != hatX) {
-            if (hx < 0) slotPress("GAUCHE") else if (hx > 0) slotPress("DROITE")
-            hatX = hx
-        }
-        if (hy != hatY) {
-            if (hy < 0) slotPress("HAUT") else if (hy > 0) slotPress("BAS")
-            hatY = hy
-        }
+        // Croix directionnelle sous forme d'axes "hat" : on garde l'état (maintenu ou non).
+        hatX = e.getAxisValue(MotionEvent.AXIS_HAT_X).roundToInt()
+        hatY = e.getAxisValue(MotionEvent.AXIS_HAT_Y).roundToInt()
         return true
     }
 
     private fun dz(v: Float): Float {
-        val d = 0.15f
+        val d = 0.10f
         return if (abs(v) < d) 0f else sign(v) * (abs(v) - d) / (1f - d)
     }
+
+    /** Courbe de réponse : plus réactive qu'avant (exposant 1,5 au lieu de 2). */
+    private fun curve(v: Float) = sign(v) * abs(v).pow(1.5f)
 
     // ------------------------------------------------------------------ boucle (~60 Hz)
 
@@ -343,24 +456,48 @@ class PadService : AccessibilityService() {
             if (fingerDown && !inFlight) endFinger()
             return
         }
+        if (now - lastFocusCheck > 1000) {
+            lastFocusCheck = now
+            refocus()
+        }
         val (w, h) = screen()
+        var moved = false
 
-        // 1. Curseur (joystick GAUCHE) — courbe quadratique pour la précision
+        // 1. Curseur rapide (joystick gauche)
         val ax = dz(lx); val ay = dz(ly)
         if (ax != 0f || ay != 0f) {
-            val speed = (300f + prefs.cursorSpeed * 180f) * (if (fine) 0.35f else 1f)
-            cx = (cx + ax * abs(ax) * speed * dt).coerceIn(0f, w - 1f)
-            cy = (cy + ay * abs(ay) * speed * dt).coerceIn(0f, h - 1f)
+            val speed = (700f + prefs.cursorSpeed * 350f) * (if (fine) 0.3f else 1f)
+            cx += curve(ax) * speed * dt
+            cy += curve(ay) * speed * dt
+            moved = true
+        }
+
+        // 2. Curseur lent (croix directionnelle) pour la précision
+        val dx = (hatX + (if (keyRight) 1 else 0) - (if (keyLeft) 1 else 0)).coerceIn(-1, 1)
+        val dy = (hatY + (if (keyDown) 1 else 0) - (if (keyUp) 1 else 0)).coerceIn(-1, 1)
+        if (dx != 0 || dy != 0) {
+            // Premier appui : petit pas de 2 px ; maintenu : déplacement lent et régulier
+            if (dx != prevDx || dy != prevDy) { cx += dx * 2f; cy += dy * 2f }
+            val slow = 25f + prefs.dpadSpeed * 25f
+            cx += dx * slow * dt
+            cy += dy * slow * dt
+            moved = true
+        }
+        prevDx = dx; prevDy = dy
+
+        if (moved) {
+            cx = cx.coerceIn(0f, w - 1f)
+            cy = cy.coerceIn(0f, h - 1f)
             moveCursorView()
         }
 
-        // 2. Défilement du graphique (joystick DROIT)
+        // 3. Défilement du graphique (joystick droit)
         val px = dz(rx); val py = dz(ry)
         val panning = px != 0f || py != 0f
         if (panning && fingerDown && fingerMode == Mode.PAN) {
-            val s = (if (prefs.invertPan) 1f else -1f) * (200f + prefs.panSpeed * 160f) * dt
-            panTx += px * abs(px) * s
-            panTy += py * abs(py) * s
+            val s = (if (prefs.invertPan) 1f else -1f) * (400f + prefs.panSpeed * 300f) * dt
+            panTx += curve(px) * s
+            panTy += curve(py) * s
         }
 
         val wanted = when {
@@ -371,9 +508,10 @@ class PadService : AccessibilityService() {
 
         if (inFlight) return
 
-        // 3. Actions ponctuelles (taps) en priorité
+        // 4. Clics et raccourcis en priorité
         if (queue.isNotEmpty()) {
-            if (fingerDown) endFinger() else dispatch(queue.removeFirst().invoke(), false)
+            if (fingerDown) { endFinger(); return }
+            if (now >= queue.first().at) dispatch(queue.removeFirst().make(), false)
             return
         }
 
@@ -391,18 +529,13 @@ class PadService : AccessibilityService() {
                 }
                 val mx = w * 0.08f; val my = h * 0.08f
                 if (panTx < mx || panTx > w - mx || panTy < my || panTy > h - my) {
-                    endFinger() // le doigt arrive au bord : on relève et on recommence au centre
+                    endFinger()
                 } else {
                     moveFinger(Mode.PAN, panTx, panTy)
                 }
             }
             Mode.NONE -> {
                 if (fingerDown) { endFinger(); return }
-                // 4. Avancer / reculer dans le temps (R1 / L1)
-                if (r1Held != l1Held) {
-                    dispatch(swipeTime(w, h, r1Held), false)
-                    return
-                }
                 // 5. Zoom (gâchettes)
                 val zin = max(rt, if (r2Key) 1f else 0f)
                 val zout = max(lt, if (l2Key) 1f else 0f)
@@ -410,6 +543,10 @@ class PadService : AccessibilityService() {
                 else if (zout > 0.2f) dispatch(pinch(w, h, false, zout), false)
             }
         }
+    }
+
+    private fun enqueue(delayMs: Long, make: () -> GestureDescription) {
+        queue.add(Job(SystemClock.uptimeMillis() + delayMs, make))
     }
 
     // ------------------------------------------------------------------ gestes
@@ -437,7 +574,6 @@ class PadService : AccessibilityService() {
         fingerMode = Mode.NONE
     }
 
-    /** Pose le doigt ou le déplace vers (tx, ty), en gardant le contact. */
     private fun moveFinger(mode: Mode, tx: Float, ty: Float) {
         val prev = fingerStroke
         if (!fingerDown || prev == null) {
@@ -450,7 +586,6 @@ class PadService : AccessibilityService() {
         }
         var nx = tx; val ny = ty
         if (abs(nx - fx) < 1f && abs(ny - fy) < 1f) {
-            // Immobile : micro-déplacement de 1 px (sous le seuil tactile) pour garder le doigt posé
             nudge = -nudge
             nx = fx + nudge
         }
@@ -461,7 +596,6 @@ class PadService : AccessibilityService() {
         dispatch(GestureDescription.Builder().addStroke(s).build(), true)
     }
 
-    /** Relève le doigt. */
     private fun endFinger() {
         val prev = fingerStroke
         if (!fingerDown || prev == null) { resetFinger(); return }
@@ -479,16 +613,6 @@ class PadService : AccessibilityService() {
             .build()
     }
 
-    private fun doubleTap(x: Float, y: Float): GestureDescription {
-        val p1 = Path().apply { moveTo(x, y); lineTo(x + 1f, y) }
-        val p2 = Path().apply { moveTo(x, y); lineTo(x + 1f, y) }
-        return GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p1, 0, 40))
-            .addStroke(GestureDescription.StrokeDescription(p2, 130, 40))
-            .build()
-    }
-
-    /** Pincer horizontal au centre (zoom sur l'axe du temps dans TradingView). */
     private fun pinch(w: Float, h: Float, zoomIn: Boolean, force: Float): GestureDescription {
         val c = w / 2f; val y = h / 2f
         val near = 90f
@@ -499,17 +623,6 @@ class PadService : AccessibilityService() {
         return GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(left, 0, 110))
             .addStroke(GestureDescription.StrokeDescription(right, 0, 110))
-            .build()
-    }
-
-    /** Glissement horizontal court pour avancer (forward) ou reculer dans le temps. */
-    private fun swipeTime(w: Float, h: Float, forward: Boolean): GestureDescription {
-        val y = h * 0.45f
-        val from = if (forward) w * 0.66f else w * 0.34f
-        val to = if (forward) w * 0.44f else w * 0.56f
-        val p = Path().apply { moveTo(from, y); lineTo(to, y) }
-        return GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, 220))
             .build()
     }
 
@@ -535,13 +648,16 @@ class PadService : AccessibilityService() {
         }
     }
 
+    private var lastToast: Toast? = null
     private fun toast(msg: String) {
-        handler.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+        handler.post {
+            lastToast?.cancel()
+            lastToast = Toast.makeText(this, msg, Toast.LENGTH_SHORT).also { it.show() }
+        }
     }
 
     // ------------------------------------------------------------------ vues
 
-    /** Fenêtre invisible 1×1 px qui reçoit les axes de la manette. */
     private class InputView(ctx: Context, val onMotion: (MotionEvent) -> Boolean) : View(ctx) {
         init {
             isFocusable = true
@@ -556,10 +672,11 @@ class PadService : AccessibilityService() {
         }
     }
 
-    /** Le curseur rond affiché par-dessus TradingView. */
+    /** Curseur rond : bleu normalement, rouge pendant l'enregistrement d'un raccourci. */
     private class CursorView(ctx: Context) : View(ctx) {
         private val d = ctx.resources.displayMetrics.density
         private var pressed = false
+        private var rec = false
         private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE; strokeWidth = 3f * d; color = 0xFFFFFFFF.toInt()
         }
@@ -571,6 +688,15 @@ class PadService : AccessibilityService() {
 
         fun setPressedState(p: Boolean) {
             if (p != pressed) { pressed = p; invalidate() }
+        }
+
+        fun setRecording(r: Boolean) {
+            if (r != rec) {
+                rec = r
+                ring.color = if (r) 0xFFFF3B30.toInt() else 0xFFFFFFFF.toInt()
+                dot.color = if (r) 0xFFFF3B30.toInt() else 0xFF2962FF.toInt()
+                invalidate()
+            }
         }
 
         override fun onDraw(canvas: Canvas) {
