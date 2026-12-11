@@ -85,7 +85,10 @@ class PadService : AccessibilityService() {
 
     // Enregistrement de raccourci
     private var recording = false
-    private val recorded = mutableListOf<Pair<Float, Float>>()
+    private val recorded = mutableListOf<Step>()
+    private var recStartX = 0f; private var recStartY = 0f
+    private var panStartX = 0f; private var panStartY = 0f
+    private var macroStroke: GestureDescription.StrokeDescription? = null
 
     // Timeframes
     private var tfIndex = -1
@@ -278,10 +281,9 @@ class PadService : AccessibilityService() {
                 if (down != holdKey) {
                     holdKey = down
                     cursorView?.setPressedState(down)
-                    if (down && recording) {
-                        val (w, h) = screen()
-                        recorded.add(cx / w to cy / h)
-                        toast("Clic ${recorded.size} enregistré — continue ou appuie sur le bouton à programmer")
+                    if (recording) {
+                        if (down) { recStartX = cx; recStartY = cy }
+                        else recordStep(recStartX, recStartY, cx, cy)
                     }
                     if (!down && !fingerDown) enqueue(0) { tap(cx, cy) }
                 }
@@ -332,11 +334,11 @@ class PadService : AccessibilityService() {
     private fun slotPress(name: String) {
         if (recording) {
             if (recorded.isEmpty()) {
-                toast("Fais d'abord au moins un clic avec A, puis appuie sur le bouton à programmer")
+                toast("Fais d'abord au moins un clic avec A (ou un défilement), puis appuie sur le bouton à programmer")
                 return
             }
             prefs.saveMacro(name, recorded.toList())
-            toast("${label(name)} enregistré (${recorded.size} clic${if (recorded.size > 1) "s" else ""})")
+            toast("${label(name)} enregistré (${recorded.size} étape${if (recorded.size > 1) "s" else ""})")
             stopRecording()
             return
         }
@@ -349,12 +351,50 @@ class PadService : AccessibilityService() {
         if (name.startsWith("TF")) tfIndex = Prefs.TIMEFRAMES.indexOf(name)
     }
 
-    private fun playMacro(pts: List<Pair<Float, Float>>) {
+    /** Enregistre un clic, ou un défilement si le doigt a bougé de plus de 2 % de l'écran. */
+    private fun recordStep(x1: Float, y1: Float, x2: Float, y2: Float, scrollOnly: Boolean = false) {
+        val (w, h) = screen()
+        val moved = abs(x2 - x1) > w * 0.02f || abs(y2 - y1) > h * 0.02f
+        if (moved) {
+            recorded.add(Step(x1 / w, y1 / h, x2 / w, y2 / h))
+            toast("Étape ${recorded.size} : défilement enregistré")
+        } else if (!scrollOnly) {
+            recorded.add(Step(x1 / w, y1 / h))
+            toast("Étape ${recorded.size} : clic enregistré — continue ou appuie sur le bouton à programmer")
+        }
+    }
+
+    /**
+     * Rejoue les étapes dans l'ordre. Un défilement est rejoué lentement puis le
+     * doigt reste posé un instant avant d'être relevé : la liste ne « glisse » pas
+     * plus loin et s'arrête au même endroit qu'à l'enregistrement.
+     */
+    private fun playMacro(steps: List<Step>) {
         val (w, h) = screen()
         val delay = 150L + prefs.macroDelay * 70L
-        pts.forEachIndexed { i, p ->
-            val x = p.first * w; val y = p.second * h
-            enqueue(i * delay) { tap(x, y) }
+        var t = 0L
+        for (st in steps) {
+            if (!st.isSwipe) {
+                val x = st.x * w; val y = st.y * h
+                enqueue(t) { tap(x, y) }
+                t += delay
+            } else {
+                val x1 = st.x * w; val y1 = st.y * h
+                val x2 = st.x2 * w; val y2 = st.y2 * h
+                enqueue(t) {
+                    val p = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
+                    val s = GestureDescription.StrokeDescription(p, 0, 450, true)
+                    macroStroke = s
+                    GestureDescription.Builder().addStroke(s).build()
+                }
+                enqueue(t) {
+                    val p = Path().apply { moveTo(x2, y2); lineTo(x2 + 1f, y2) }
+                    val s = macroStroke!!.continueStroke(p, 0, 200, false)
+                    macroStroke = null
+                    GestureDescription.Builder().addStroke(s).build()
+                }
+                t += 450 + 200 + delay + 250
+            }
         }
     }
 
@@ -384,7 +424,7 @@ class PadService : AccessibilityService() {
             recording = true
             recorded.clear()
             cursorView?.setRecording(true)
-            toast("● Enregistrement : fais tes clics avec A (ex. menu des timeframes puis « 5m »), puis appuie sur X, Y ou L1/R1 + A/B/X/Y. Select pour annuler.")
+            toast("● Enregistrement : clics avec A, défilement avec le joystick droit ou A maintenu. Puis appuie sur X, Y ou L1/R1 + A/B/X/Y. Select pour annuler.")
         }
     }
 
@@ -580,6 +620,7 @@ class PadService : AccessibilityService() {
             val p = Path().apply { moveTo(tx, ty); lineTo(tx + 1f, ty) }
             val s = GestureDescription.StrokeDescription(p, 0, 40, true)
             fx = tx + 1f; fy = ty
+            panStartX = tx; panStartY = ty
             fingerStroke = s; fingerDown = true; fingerMode = mode
             dispatch(GestureDescription.Builder().addStroke(s).build(), true)
             return
@@ -599,6 +640,7 @@ class PadService : AccessibilityService() {
     private fun endFinger() {
         val prev = fingerStroke
         if (!fingerDown || prev == null) { resetFinger(); return }
+        if (recording && fingerMode == Mode.PAN) recordStep(panStartX, panStartY, fx, fy, scrollOnly = true)
         nudge = -nudge
         val p = Path().apply { moveTo(fx, fy); lineTo(fx + nudge, fy) }
         val s = prev.continueStroke(p, 0, 20, false)
