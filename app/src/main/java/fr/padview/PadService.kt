@@ -44,6 +44,11 @@ import kotlin.math.sign
  */
 class PadService : AccessibilityService() {
 
+    companion object {
+        /** Vrai tant que le service tourne réellement (lu par l'écran de réglages). */
+        @Volatile var running = false
+    }
+
     private enum class Mode { NONE, PAN, HOLD }
 
     private class Job(val at: Long, val make: () -> GestureDescription)
@@ -63,6 +68,11 @@ class PadService : AccessibilityService() {
     private var inTarget = false
     private var connected = false
     private var lastFocusCheck = 0L
+    private var startDownAt = 0L
+    private val startLongPress = Runnable {
+        startDownAt = 0L
+        hardReset()
+    }
 
     // Curseur virtuel (coordonnées écran)
     private var cx = 0f
@@ -119,25 +129,77 @@ class PadService : AccessibilityService() {
         cx = w / 2f; cy = h / 2f
         addOverlays()
         connected = true
+        running = true
         lastTick = SystemClock.uptimeMillis()
         handler.post(tick)
         updateState()
     }
 
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        running = false
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         connected = false
+        running = false
         handler.removeCallbacksAndMessages(null)
+        removeOverlays()
+        super.onDestroy()
+    }
+
+    private fun removeOverlays() {
         try { cursorView?.let { wm.removeView(it) } } catch (_: Exception) {}
         try { inputView?.let { wm.removeView(it) } } catch (_: Exception) {}
-        super.onDestroy()
+        cursorView = null; cursorLp = null; inputView = null; inputLp = null
+    }
+
+    /** Remet tout à zéro sans réinstaller (Start maintenu 2 secondes). */
+    private fun hardReset() {
+        removeOverlays()
+        resetFinger()
+        inFlight = false
+        resetPad()
+        stopRecording()
+        paused = false
+        inTarget = true
+        val (w, h) = screen()
+        cx = w / 2f; cy = h / 2f
+        try { addOverlays() } catch (_: Exception) {}
+        updateState()
+        toast("PadView réinitialisé")
     }
 
     override fun onInterrupt() {}
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        try { handleWindowEvent(event) } catch (_: Exception) {}
+    }
+
+    private val activityCache = HashMap<String, Boolean>()
+
+    /**
+     * Ne compte que les vrais changements d'appli (une Activity au premier plan).
+     * Les popups, notifications flottantes, barres d'outils de jeu HyperOS, etc.
+     * ne font plus disparaître le curseur.
+     */
+    private fun isActivity(pkg: String, cls: String?): Boolean {
+        if (cls.isNullOrEmpty()) return false
+        val key = "$pkg/$cls"
+        return activityCache.getOrPut(key) {
+            try {
+                packageManager.getActivityInfo(android.content.ComponentName(pkg, cls), 0)
+                true
+            } catch (_: Exception) { false }
+        }
+    }
+
+    private fun handleWindowEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName || pkg == "com.android.systemui" || pkg in imePackages) return
+        // Tout événement venant de TradingView le rend actif ; pour quitter, il faut une vraie autre appli.
+        if (pkg != Prefs.TRADINGVIEW && !isActivity(pkg, event.className?.toString())) return
         val now = pkg == Prefs.TRADINGVIEW
         if (now != inTarget) {
             inTarget = now
@@ -246,6 +308,10 @@ class PadService : AccessibilityService() {
     // ------------------------------------------------------------------ boutons
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
+        return try { handleKey(event) } catch (_: Exception) { false }
+    }
+
+    private fun handleKey(event: KeyEvent): Boolean {
         val code = event.keyCode
         if (!isPadKey(event)) return false
         if (!connected || !inScope()) return false
@@ -253,7 +319,14 @@ class PadService : AccessibilityService() {
         val first = down && event.repeatCount == 0
 
         if (code == KeyEvent.KEYCODE_BUTTON_START) {
-            if (first) togglePause()
+            if (first) {
+                startDownAt = SystemClock.uptimeMillis()
+                handler.postDelayed(startLongPress, 2000)
+            } else if (!down) {
+                handler.removeCallbacks(startLongPress)
+                if (startDownAt != 0L) togglePause()
+                startDownAt = 0L
+            }
             return true
         }
         if (paused) return false
@@ -454,6 +527,10 @@ class PadService : AccessibilityService() {
     // ------------------------------------------------------------------ joysticks
 
     private fun onJoystick(e: MotionEvent): Boolean {
+        return try { readJoystick(e) } catch (_: Exception) { false }
+    }
+
+    private fun readJoystick(e: MotionEvent): Boolean {
         if (!active()) return false
         val dev = e.device
         fun has(axis: Int) = dev?.getMotionRange(axis, e.source) != null
@@ -498,6 +575,14 @@ class PadService : AccessibilityService() {
         }
         if (now - lastFocusCheck > 1000) {
             lastFocusCheck = now
+            val cv = cursorView; val iv = inputView
+            if (cv == null || iv == null || !cv.isAttachedToWindow || !iv.isAttachedToWindow) {
+                // Une fenêtre de PadView a été retirée par le système : on la recrée.
+                removeOverlays()
+                try { addOverlays() } catch (_: Exception) {}
+                updateState()
+            }
+            if (cursorView?.visibility != View.VISIBLE) cursorView?.visibility = View.VISIBLE
             refocus()
         }
         val (w, h) = screen()
